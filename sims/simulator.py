@@ -92,6 +92,9 @@ class Simulator:
         if pdb_name is None:
             pdb_name = make_sims.choose_pdb()
         else:
+            pdb_name = [n for n in paths_and_const.RANDOM_PDBS if n.endswith(pdb_name)]
+            assert len(pdb_name ) == 1
+            pdb_name = pdb_name[0]
             assert os.path.exists(pdb_name)
             assert os.path.isdir(pdb_name)
         crystal_scale = 1
