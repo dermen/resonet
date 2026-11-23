@@ -29,10 +29,19 @@ def get_parser():
     parser.add_argument("--nesterov", action="store_true",
                         help="use nesterov momentum (SGD)")
     parser.add_argument("--damp", type=float, default=0, help="dampening (SGD)")
+    # >>> CHAMIDK-EDIT OPTIMIZER-OPTION 2026-10-27 BEGIN
+    parser.add_argument("--optimizer", type=str, choices=["sgd", "adam"], default="sgd",
+                        help="optimizer (default: sgd, as in the paper). With adam, --momentum, --nesterov "
+                             "and --damp are ignored; typical adam learning rates are ~1e-4 to 1e-3")
+    # <<< CHAMIDK-EDIT OPTIMIZER-OPTION 2026-10-27 END
     parser.add_argument("--useSGNums", action="store_true", help="Along with each image data loaders will provide space group numbers (only used to oriMode=True fits)")
     parser.add_argument("--useGeom", action="store_true",
                         help="if geom is included as a dataset in the input file, use it for training")
     parser.add_argument("--error", type=float, default=0.07, help="the error threshold the model consider accurate")
+    # >>> CHAMIDK-EDIT REL-ERROR 2026-11-19
+    parser.add_argument("--relError", type=float, default=None,
+                        help="count a prediction as accurate if its resolution d is within this fraction of the label's d "
+                             "(e.g. 0.10 = 10%%), instead of the absolute --error cut; applies to every logged accuracy")
     parser.add_argument("--weights", type=str, choices=["IMAGENET1K_V2","IMAGENET1K_V1"],
                         help="whether use pretrained weights", default=None)
     parser.add_argument("--transform", action="store_true", help="whether use data augmentation")
@@ -48,6 +57,15 @@ def get_parser():
     parser.add_argument("--kernelSize", type=int, default=7, help="Size of the resnet conv1 kernel (default=7)")
     parser.add_argument("--numFC", type=int, default=100, help="num FC 1")
     parser.add_argument("--testMaster", type=str, default=None, help="optional master file to read test examples. Inference will be tested against these data in addition to the training and validation sets")
+    # >>> CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19 BEGIN
+    parser.add_argument("--externalIsRealData", action="store_true",
+                        help="--testMaster holds real (experimental) data, e.g. the SSRL benchmark file: use all 4 quadrants "
+                             "(images_quads, best quadrant kept), only frames with in_aimless_range=1, no augmentation, and "
+                             "the B-factor MLP resolution correction, as SSRL's run_ai.py does")
+    parser.add_argument("--testLabelSel", nargs="+", default=None,
+                        help="label name(s) to read from --testMaster (default: same as --labelSel), e.g. "
+                             "one_over_reso_isigi or one_over_reso_cc12")
+    # <<< CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19 END
     return parser
 
 
@@ -103,7 +121,24 @@ def get_logger(filename=None, level="info", do_nothing=False):
     return logger
 
 
-def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3):
+# >>> CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19 BEGIN
+B_TO_D_MLP = "/home/sw/interceptor/resonet_models/bfactor_to_resolution.nn"   # same MLP as SSRL's run_ai.py --mlpmodel
+_B_TO_D_CACHE = {}
+
+
+def _get_b_to_d_mlp(dev):
+    """the B-factor-to-resolution MLP on device `dev`, loaded once"""
+    key = str(dev)
+    if key not in _B_TO_D_CACHE:
+        from resonet.utils.mlp_fit import CurveFitMLP
+        _B_TO_D_CACHE[key] = CurveFitMLP.load_model(B_TO_D_MLP).to(dev).eval()
+    return _B_TO_D_CACHE[key]
+# <<< CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19 END
+
+
+#def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3):
+def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3, external_is_real_data=False,
+             rel_error=None, label_is_inverse=True): #added new boolean flag; CHAMIDK-EDIT REL-ERROR 2026-11-19: rel_error
     """
     tens is return value of tensorloader
     TODO make validation multi-channel (e.g. average accuracy over all labels)
@@ -118,6 +153,7 @@ def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3):
     all_lab = []
     all_pred = []
     all_loss = []
+    all_loss_raw = []   # CHAMIDK-EDIT RAW-REAL-LOSS 2026-11-20: real-data loss before the B-factor MLP
     for i, tensors in enumerate(input_tens):
         data = (tensors[0],)
         labels = tensors[1]
@@ -129,7 +165,31 @@ def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3):
                 sgnums = tensors[2]
         if COMM is None or COMM.rank==0:
             print("validation batch %d"% i,end="\r", flush=True)
-        pred = model(*data)
+
+        # >>> CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19 BEGIN
+        # Original line (outside the rank-0 print block, so every MPI rank predicts):
+        #   pred = model(*data)
+        if external_is_real_data and data[0].dim() == 4 and data[0].shape[1] > 1:
+            # real data stored as all quadrants per image (images_quads: batch x 4 x 512 x 512): run each
+            # quadrant separately and keep the best one (largest 1/d = smallest d), as resonet
+            # ImagePredict.detect_resolution(use_min=True) and the benchmark (--combine min) do
+            x = data[0]
+            nb, nq = x.shape[:2]
+            x = x.reshape(nb * nq, 1, *x.shape[2:])
+            rest = tuple(t.repeat_interleave(nq, dim=0) for t in data[1:])   # geometry: one copy per quadrant
+            pred = model(x, *rest).reshape(nb, nq).max(dim=1, keepdim=True).values
+        else:
+            pred = model(*data)   # 1/d from the network (1/A)
+        if external_is_real_data:
+            # CHAMIDK-EDIT RAW-REAL-LOSS 2026-11-20: also score the raw model output (no MLP) on the same images
+            if not ori_loss and not using_bce:
+                all_loss_raw.append(criterion(pred.reshape(labels.shape), labels).item())
+            # real data: use 1/d after the B-factor MLP, as resonet ImagePredict.d_from_MLP / SSRL's pipeline:
+            # d = 1/pred -> B = 4 d^2 + 12 (Holton 2009) -> MLP -> d_mlp; prediction = 1/d_mlp
+            mlp = _get_b_to_d_mlp(pred.device)
+            d = 1 / pred.float().clamp(min=1e-3)          # guard against 1/d <= 0 (d would be infinite)
+            pred = (1 / mlp(4 * d ** 2 + 12)).to(pred.dtype)
+        # <<< CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19 END
 
         if len(pred.shape)==3 and not ori_loss:
             nbatch = pred.shape[0]
@@ -152,8 +212,21 @@ def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3):
                 # this is the ori_loss=True case
                 errors = loss_per[:, None] * 180/np.pi #orientation.loss(pred, labels, reduce=False)[:,None]
             else:
-                errors = (pred-labels).abs()
-            is_accurate = errors < error
+                # >>> CHAMIDK-EDIT REL-ERROR 2026-11-19 BEGIN
+                # Original lines:
+                #   errors = (pred-labels).abs()
+                #   is_accurate = errors < error
+                if rel_error is not None:
+                    # accurate = predicted resolution d within rel_error (e.g. 0.10 = 10%) of the label's d
+                    p_, l_ = pred.float(), labels.float()
+                    if label_is_inverse:   # values are 1/d: |d_pred - d_lab| / d_lab = |l/p - 1|
+                        errors = (l_ / p_.clamp(min=1e-6) - 1).abs()
+                    else:                  # values are d
+                        errors = (p_ / l_ - 1).abs()
+                else:
+                    errors = (pred-labels).abs()
+                # <<< CHAMIDK-EDIT REL-ERROR 2026-11-19 END
+            is_accurate = errors < (rel_error if (rel_error is not None and not ori_loss) else error)
             nacc += is_accurate.all(dim=1).sum().item()
             total += len(labels)
 
@@ -164,6 +237,7 @@ def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3):
         all_lab = COMM.bcast(COMM.reduce(all_lab))
         all_pred = COMM.bcast(COMM.reduce(all_pred))
         all_loss = COMM.bcast(COMM.reduce(all_loss))
+        all_loss_raw = COMM.bcast(COMM.reduce(all_loss_raw))   # CHAMIDK-EDIT RAW-REAL-LOSS 2026-11-20
         nacc = COMM.bcast(COMM.reduce(nacc))
         total = COMM.bcast(COMM.reduce(total))
 
@@ -179,14 +253,29 @@ def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3):
 
     elif not using_bce:
         acc = nacc / total*100.
-        pears = [pearsonr(L,P)[0] for L,P in zip(all_lab, all_pred)]
-        spears = [spearmanr(L,P)[0] for L,P in zip(all_lab, all_pred)]
+        # >>> CHAMIDK-EDIT NAN-GUARD 2026-10-23 BEGIN
+        # pearsonr/spearmanr raise ValueError on NaN/inf predictions (training diverged),
+        # which crashed the run before the checkpoint was saved. Log it and report nan instead.
+        # Original lines:
+        #   pears = [pearsonr(L,P)[0] for L,P in zip(all_lab, all_pred)]
+        #   spears = [spearmanr(L,P)[0] for L,P in zip(all_lab, all_pred)]
+        finite = np.all(np.isfinite(all_pred))
+        if not finite:
+            logger.critical("\tNaN/inf in predictions at Ep%d -- training has diverged" % (epoch+1))
+        pears = [pearsonr(L,P)[0] if finite else np.nan for L,P in zip(all_lab, all_pred)]
+        spears = [spearmanr(L,P)[0] if finite else np.nan for L,P in zip(all_lab, all_pred)]
+        # <<< CHAMIDK-EDIT NAN-GUARD 2026-10-23 END
         logger.info("\taccuracy at Ep%d: %.2f%%" \
             % (epoch+1, acc))
         for pear, spear in zip(pears, spears):
             logger.info("\tpredicted-VS-truth: PearsonR=%.3f%%, SpearmanR=%.3f%%" \
                 % (pear*100, spear*100))
         ave_loss = np.mean(all_loss)
+        # >>> CHAMIDK-EDIT RAW-REAL-LOSS 2026-11-20: logged just before "Train loss=..., Test extern loss=..."
+        if all_loss_raw:
+            logger.info("\treal-data loss: raw (no MLP)=%.7f, with B-factor MLP=%.7f"
+                        % (np.mean(all_loss_raw), ave_loss))
+        # <<< CHAMIDK-EDIT RAW-REAL-LOSS 2026-11-20
         return acc, ave_loss, all_lab, all_pred
     else:
         acc = np.sum(all_pred == all_lab) / all_pred.shape[-1] * 100
@@ -269,6 +358,21 @@ def update_plots(ax0,ax1, epoch):
     ax1.legend(prop={"size":12})
 
 
+# >>> CHAMIDK-EDIT OPTIMIZER-OPTION 2026-10-27 BEGIN
+def make_optimizer(params, opt_name, lr, momentum=0.9, weight_decay=0, nesterov=False, damp=0):
+    """
+    :param params: model parameters
+    :param opt_name: "sgd" or "adam" (momentum, nesterov and damp only apply to sgd)
+    """
+    if opt_name == "sgd":
+        return optim.SGD(params, lr=lr, momentum=momentum, weight_decay=weight_decay, nesterov=nesterov, dampening=damp)
+    elif opt_name == "adam":
+        return optim.Adam(params, lr=lr, weight_decay=weight_decay)
+    else:
+        raise ValueError("unknown optimizer %s (choose sgd or adam)" % opt_name)
+# <<< CHAMIDK-EDIT OPTIMIZER-OPTION 2026-10-27 END
+
+
 def _train_iter(data, labels, model, criterion, optimizer, sgnums=None):
     """
     :param data: data tensor
@@ -308,7 +412,10 @@ def do_training(h5input, h5label, h5imgs, outdir,
          title=None, COMM=None, ngpu_per_node=1, use_geom=False,
          error=0.3, weights=None, use_transform=False,
          cp=None, ori_mode=False, eval_mode_only=True, debug_mode=False,
-         use_sgnums=False, manual_seed=None, kernel_size=7, num_fc=100, test_master=None):
+         use_sgnums=False, manual_seed=None, kernel_size=7, num_fc=100, test_master=None,
+         opt_name="sgd",  # CHAMIDK-EDIT OPTIMIZER-OPTION 2026-10-27: opt_name
+         external_is_real_data=False, test_label_sel=None,  # CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19
+         rel_error=None):  # CHAMIDK-EDIT REL-ERROR 2026-11-19
 
     training_args = list(locals().items())
     # model and criterion choices
@@ -365,9 +472,36 @@ def do_training(h5input, h5label, h5imgs, outdir,
 
 
     test_extern_imgs = None
+    # >>> CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19 BEGIN
+    # Original lines:
+    #   if test_master:
+    #       test_extern_imgs = H5SimDataDset(test_master, transform=transform,
+    #                                 **common_args)
     if test_master:
-        test_extern_imgs = H5SimDataDset(test_master, transform=transform,
-                                  **common_args)
+        ext_args = dict(common_args)
+        if test_label_sel is not None:   # label name(s) in the test master can differ from the training file
+            ext_args["label_sel"] = test_label_sel
+        ext_transform = transform
+        keep_rows = None
+        if external_is_real_data:
+            ext_transform = None   # never augment real data
+            with h5py.File(test_master, "r") as h5_:
+                if "images_quads" in h5_:   # all 4 quadrants per image (best one kept in validate)
+                    ext_args["images"] = "images_quads"
+                lab_names_ = [n.decode() if isinstance(n, bytes) else n
+                              for n in h5_[ext_args["labels"]].attrs.get("names", [])]
+                if "in_aimless_range" in lab_names_:   # only the frames AIMLESS merged into the label
+                    col_ = h5_[ext_args["labels"]][:, lab_names_.index("in_aimless_range")]
+                    keep_rows = [int(r) for r in np.flatnonzero(col_ > 0.5)]
+        test_extern_imgs = H5SimDataDset(test_master, transform=ext_transform, **ext_args)
+        if external_is_real_data and (COMM is None or COMM.rank == 0):
+            print("Real-data test set %s: images=%s, labels=%s, %s frames" % (
+                test_master, ext_args["images"], ext_args["label_sel"],
+                "all %d" % len(test_extern_imgs) if keep_rows is None
+                else "%d merged of %d" % (len(keep_rows), len(test_extern_imgs))), flush=True)
+        if keep_rows is not None:
+            test_extern_imgs = torch.utils.data.Subset(test_extern_imgs, keep_rows)
+    # <<< CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19 END
 
     print("Randomly splitting the datasets!")
     gen = torch.Generator().manual_seed(0)
@@ -411,8 +545,13 @@ def do_training(h5input, h5label, h5imgs, outdir,
                                          dev=all_imgs.dev)
         else:
             criterion = orientation.loss
-    optimizer = optim.SGD(nety.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay, nesterov=nesterov, dampening=damp )
-    #optimizer = optim.Adam(nety.parameters(), lr=lr)
+    # >>> CHAMIDK-EDIT OPTIMIZER-OPTION 2026-10-27 BEGIN
+    # Original lines:
+    #   optimizer = optim.SGD(nety.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay, nesterov=nesterov, dampening=damp )
+    #   #optimizer = optim.Adam(nety.parameters(), lr=lr)
+    optimizer = make_optimizer(nety.parameters(), opt_name, lr, momentum=momentum,
+                               weight_decay=weight_decay, nesterov=nesterov, damp=damp)
+    # <<< CHAMIDK-EDIT OPTIMIZER-OPTION 2026-10-27 END
     if cp is not None:
         optimizer.load_state_dict(cp["optimizer_state"])
 
@@ -460,7 +599,7 @@ def do_training(h5input, h5label, h5imgs, outdir,
     test_tens = DataLoader(test_imgs, batch_size=bs, shuffle=shuffle, sampler=test_sampler)
     test_extern_tens = None
     if test_extern_imgs is not None:
-        test_extern_tens = DataLoader(test_extern_imgs, batch_size=1, shuffle=shuffle, sampler=test_extern_sampler)
+        test_extern_tens = DataLoader(test_extern_imgs, batch_size=bs, shuffle=shuffle, sampler=test_extern_sampler) #changed to bs from 1
     nbatch = np.ceil((train_stop - train_start) / bs)
     if COMM is not None:
         nbatch = np.ceil((train_stop - train_start) / bs / COMM.size)
@@ -519,12 +658,19 @@ def do_training(h5input, h5label, h5imgs, outdir,
         nety.eval()
         with torch.no_grad():
             logger.info("Computing test accuracy:")
-            acc, test_loss, test_lab, test_pred = validate(test_tens, nety, epoch, criterion, COMM, error=error)
+            # >>> CHAMIDK-EDIT REL-ERROR 2026-11-19: relative accuracy (labels named one_over_* are 1/d)
+            _inv = lambda sel: bool(sel) and all(isinstance(n, str) and n.startswith("one_over") for n in sel)
+            acc, test_loss, test_lab, test_pred = validate(test_tens, nety, epoch, criterion, COMM, error=error,
+                                                           rel_error=rel_error, label_is_inverse=_inv(label_sel))
             logger.info("Computing train accuracy:")
-            train_acc,train_loss,_,_ = validate(train_tens_validate, nety, epoch, criterion, COMM, error=error)
+            train_acc,train_loss,_,_ = validate(train_tens_validate, nety, epoch, criterion, COMM, error=error,
+                                                rel_error=rel_error, label_is_inverse=_inv(label_sel))
             if test_extern_tens is not None:
                 logger.info("Computing test-external accuracy:")
-                ext_acc, test_ext_loss, _, _ = validate(test_extern_tens, nety, epoch, criterion, COMM, error=error)
+                ext_acc, test_ext_loss, _, _ = validate(test_extern_tens, nety, epoch, criterion, COMM, error=error,
+                                                        external_is_real_data=external_is_real_data,  # CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19
+                                                        rel_error=rel_error,
+                                                        label_is_inverse=_inv(test_label_sel or label_sel))
 
             if test_extern_tens is not None:
                 logger.info("Train loss=%.7f, Test loss=%.7f, Test extern loss=%.7f" % (train_loss, test_loss, test_ext_loss))
@@ -620,7 +766,11 @@ def main():
                 use_transform=args.transform, eval_mode_only=not args.noEvalOnly,
                 ori_mode=args.oriMode, debug_mode=args.debugMode,
                 use_sgnums=args.useSGNums, manual_seed=args.manualSeed, kernel_size=args.kernelSize, num_fc=args.numFC,
-                test_master=args.testMaster)
+                test_master=args.testMaster,
+                opt_name=args.optimizer,  # CHAMIDK-EDIT OPTIMIZER-OPTION 2026-10-27: opt_name
+                external_is_real_data=args.externalIsRealData,
+                test_label_sel=args.testLabelSel,  # CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19
+                rel_error=args.relError)  # CHAMIDK-EDIT REL-ERROR 2026-11-19
 
 
 if __name__ == "__main__":

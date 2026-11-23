@@ -34,4 +34,8 @@ net.do_training(args.input, args.labelName, args.imgsName, args.outdir,
             use_transform=args.transform, eval_mode_only=not args.noEvalOnly,
             debug_mode=args.debugMode, ori_mode=args.oriMode, use_sgnums=args.useSGNums,
             manual_seed=args.manualSeed, kernel_size=args.kernelSize, num_fc=args.numFC,
-            test_master=args.testMaster)
+            test_master=args.testMaster,
+            opt_name=args.optimizer,  # CHAMIDK-EDIT OPTIMIZER-OPTION 2026-10-27: opt_name
+            external_is_real_data=args.externalIsRealData,
+            test_label_sel=args.testLabelSel,  # CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19
+            rel_error=args.relError)  # CHAMIDK-EDIT REL-ERROR 2026-11-19

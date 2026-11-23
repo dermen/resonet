@@ -46,7 +46,7 @@ def main():
                 test_l = float(l.split("=")[-1])
                 print("train l, test l = %f, %f" % (train_l, test_l))
             else:
-                test_l = float( l.split("=")[1].split(",")[0] )
+                test_l = float( l.split("=")[2].split(",")[0] )
                 test_ext_l = float(l.split("=")[-1])
                 test_ext_loss.append(test_ext_l)
                 print("train l, test l, test-ext l = %f, %f, %f" % (train_l, test_l, test_ext_l))
