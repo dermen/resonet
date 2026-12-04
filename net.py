@@ -562,7 +562,7 @@ def do_training(h5input, h5label, h5imgs, outdir,
         # RESNets map their output through the geometry (a pixel radius -> 1/d), so with geometry the
         # head models label 0 as a radius; LeNet takes the geometry as extra features instead
         geom_dim0 = use_geom and arch.startswith("res")
-        head = MoGHead(all_imgs.nlab, num_comp, geom_dim0=geom_dim0, log_dims=log_dims)
+        head = MoGHead(all_imgs.nlab, num_comp, geom_dim0=geom_dim0, log_dims=log_dims, label_names=label_sel)
         # standardise each latent label over the training split
         train_rows = np.sort(train_imgs.indices)
         with h5py.File(h5input, "r") as h5_:
@@ -587,6 +587,8 @@ def do_training(h5input, h5label, h5imgs, outdir,
                                 kernel_size=kernel_size, num_fc=num_fc)
             if head is not None:
                 nety.prob_head = head.cpu()  # standardisation is restored from the checkpoint
+                # checkpoints from before the head config was saved
+                cp["model_state"].setdefault("prob_head._extra_state", head.config)
             nety.load_state_dict(cp["model_state"])
             nety = nety.to(all_imgs.dev)
 

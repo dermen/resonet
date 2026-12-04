@@ -56,18 +56,20 @@ def inv_reso_to_radius(q, y):
 
 class MoGHead(nn.Module):
 
-    def __init__(self, ndim=1, num_comp=4, geom_dim0=False, log_dims=None):
+    def __init__(self, ndim=1, num_comp=4, geom_dim0=False, log_dims=None, label_names=None):
         """
         :param ndim: number of labels D (columns of the label tensor)
         :param num_comp: number of mixture components K
         :param geom_dim0: label 0 is 1/d and is modelled as a log pixel radius through the geometry
         :param log_dims: indices of labels modelled in log space (labels must be > 0)
+        :param label_names: optional names of the D labels (e.g. the --labelSel names), for inference
         """
         super().__init__()
         self.ndim = ndim
         self.num_comp = num_comp
         self.geom_dim0 = geom_dim0
         self.log_dims = sorted(log_dims or [])
+        self.label_names = list(label_names) if label_names is not None else None
         assert not (geom_dim0 and 0 in self.log_dims)
         # latent standardisation, set from the training labels by fit_standardisation
         # (buffers so they are saved in the model state dict)
@@ -75,6 +77,37 @@ class MoGHead(nn.Module):
         self.register_buffer("scale", torch.ones(ndim))
         self.register_buffer("tril_rows", torch.tril_indices(ndim, ndim)[0], persistent=False)
         self.register_buffer("tril_cols", torch.tril_indices(ndim, ndim)[1], persistent=False)
+
+    @property
+    def config(self):
+        """constructor kwargs; saved in the state dict (get_extra_state) so a model file can rebuild its head"""
+        return {"ndim": self.ndim, "num_comp": self.num_comp, "geom_dim0": self.geom_dim0,
+                "log_dims": list(self.log_dims), "label_names": self.label_names}
+
+    def get_extra_state(self):
+        return self.config
+
+    def set_extra_state(self, state):
+        for k in ("ndim", "num_comp", "geom_dim0", "log_dims"):
+            if state[k] != self.config[k]:
+                raise ValueError("MoGHead %s=%s, but the state dict has %s=%s" % (k, self.config[k], k, state[k]))
+        self.label_names = state.get("label_names")
+
+    @classmethod
+    def from_state_dict(cls, state, prefix="prob_head.", **kwargs):
+        """
+        build a head from a model state dict (as saved by net.py)
+        :param kwargs: head constructor kwargs, only needed for model files saved without the head config
+        :return: the head, or None if the state dict has no head
+        """
+        if prefix + "loc" not in state:
+            return None
+        config = state.get(prefix + "_extra_state")
+        if config is None:
+            if "num_comp" not in kwargs:
+                raise ValueError("model file has no MoG head config: pass num_comp, geom_dim0, log_dims")
+            config = dict(kwargs, ndim=len(state[prefix + "loc"]))
+        return cls(**config)
 
     @property
     def num_params(self):
