@@ -36,6 +36,13 @@ def args(use_joblib=False):
     parser.add_argument("--randAxis", action="store_true", help="a random axis will be chosen, then, for all simulations, each crystal will be rotated a random amount about that axis. This supercedes twoAxisOnly and axisRotOnly")
     parser.add_argument("--randWave", action="store_true", help="randomize the beam wavelength")
     parser.add_argument("--randScale", action="store_true", help="randomize the crystal domain size")
+    parser.add_argument("--spotScaleRange", nargs=2, type=float, default=None,   # CHAMIDK-EDIT SPOT-SCALE 2026-12-03
+                        help="multiply the spots (not the background) of each shot by a factor drawn log-uniformly "
+                             "in this range, before noise (e.g. 0.002 0.5). Saved as label 'spot_scale'. Default: 1")
+    parser.add_argument("--bgScaleRange", nargs=2, type=float, default=None,   # CHAMIDK-EDIT BG-SCALE 2026-12-04
+                        help="scale the background of each shot by a factor drawn log-uniformly in this range "
+                             "(continuous, e.g. 0.002 0.5), instead of the discrete --varyBgScale choices. Cannot be "
+                             "combined with --varyBgScale/--lowBgChance. Saved as label 'bg_scale'. Default: 1")
     parser.add_argument("--axisRotOnly", choices=[0,1,2], type=int, default=None, help="Rotate the crystals about soecified axis (as a control)")
     parser.add_argument("--twoAxisOnly", choices=[0,1,2], type=int, default=None, help="Rotate the crystals about specified axes (as a control) (0=xy, 1=xz, 2=yz)")
     parser.add_argument("--expt", type=str)
@@ -62,7 +69,15 @@ def args(use_joblib=False):
         parser.print_help()
         sys.exit()
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    # >>> CHAMIDK-EDIT BG-SCALE 2026-12-04: --bgScaleRange replaces the discrete --varyBgScale draw, so do not allow both
+    if args.bgScaleRange is not None:
+        if args.varyBgScale or args.lowBgChance:
+            parser.error("--bgScaleRange cannot be combined with --varyBgScale or --lowBgChance")
+        if not 0 < args.bgScaleRange[0] <= args.bgScaleRange[1]:
+            parser.error("--bgScaleRange needs 0 < LO <= HI")
+    # <<< CHAMIDK-EDIT BG-SCALE 2026-12-04
+    return args
 
 
 def run(args, seeds, jid, njobs, gvec=None):
@@ -233,7 +248,8 @@ def run(args, seeds, jid, njobs, gvec=None):
                        "beam_center_fast", "beam_center_slow",
                        "cent_fast_train", "cent_slow_train",
                        "Na", "Nb", "Nc", "pdb", "mos_spread","xtal_scale"] \
-                      + ["r%d" % x for x in range(1, 10)] + ['pitch_deg', 'yaw_deg', "bg_only"]
+                      + ["r%d" % x for x in range(1, 10)] + ['pitch_deg', 'yaw_deg', "bg_only"] \
+                      + ["spot_scale"]  # CHAMIDK-EDIT SPOT-SCALE 2026-12-03: appended last so existing column numbers do not change
         geom_names = ["detdist", "wavelen", "pixsize", "xdim", "ydim"]
         lab_dset = out.create_dataset("labels", dtype=np.float32, shape=(Nshot, len(param_names)) , **comp_args)
         geom_dset = out.create_dataset("geom", dtype=np.float32, shape=(Nshot, len(geom_names)), **comp_args)
@@ -270,6 +286,12 @@ def run(args, seeds, jid, njobs, gvec=None):
         else:
             rotMats = Rotation.random(Nshot).as_matrix()
         times = []  # store processing times per shot
+        # >>> CHAMIDK-EDIT TIMING 2026-12-07: per-image step timings, one CSV per rank next to the h5 file
+        TIME_COLS = ["crystal", "geometry", "spots", "bfactor", "background", "bg_scale", "scale", "noise", "finish",
+                     "simulate_total"]
+        tlog = open(os.path.join(args.outdir, "timings_rank%d.csv" % jid), "w")
+        tlog.write("rank,shot,pdb,n_mos_domains,pre_simulate," + ",".join(TIME_COLS) + ",post_simulate,shot_total\n")
+        # <<< CHAMIDK-EDIT TIMING 2026-12-07
 
         # random generators
         random_dist = random_wave = None
@@ -329,6 +351,7 @@ def run(args, seeds, jid, njobs, gvec=None):
             if not args.bgOnly and args.randHits:
                 HS.bg_only = np.random.choice([0,1])
 
+            _t_sim0 = time.time()  # CHAMIDK-EDIT TIMING 2026-12-07
             params, spots, imgs, shot_det, shot_beam = HS.simulate(rot_mat=rotMats[i_shot],
                                       multi_lattice_chance=args.multiChance,
                                       mos_min_max=args.mosMinMax,
@@ -342,7 +365,10 @@ def run(args, seeds, jid, njobs, gvec=None):
                                       randomize_scale=args.randScale,
                                       low_bg_chance=args.lowBgChance,
                                       uniform_reso=args.uniReso,
-                                      cbf_name=cbf_name)
+                                      cbf_name=cbf_name,
+                                      spot_scale_range=args.spotScaleRange,  # CHAMIDK-EDIT SPOT-SCALE 2026-12-03
+                                      bg_scale_range=args.bgScaleRange)  # CHAMIDK-EDIT BG-SCALE 2026-12-04
+            _t_sim1 = time.time()  # CHAMIDK-EDIT TIMING 2026-12-07
 
             if args.sanityTestOps:
                 assert args.shotsPerEx == 1
@@ -368,7 +394,9 @@ def run(args, seeds, jid, njobs, gvec=None):
                                                      randomize_wavelen=random_wave,
                                                      randomize_scale=args.randScale,
                                                      low_bg_chance=args.lowBgChance,
-                                                     uniform_reso=args.uniReso)
+                                                     uniform_reso=args.uniReso,
+                                                     spot_scale_range=args.spotScaleRange,  # CHAMIDK-EDIT SPOT-SCALE 2026-12-03
+                                                     bg_scale_range=args.bgScaleRange)  # CHAMIDK-EDIT BG-SCALE 2026-12-04
                     if not np.allclose(spots, spots2):
                         assert args.centerCrop  # we only care about this allclose test if center crop is true (orientation mode)
                         max_pool = counter_utils.mx_gamma(stride=center_ds_fact, dim=cropdim)
@@ -464,6 +492,7 @@ def run(args, seeds, jid, njobs, gvec=None):
                 pdb = np.nan
                 params["mos_spread"]=np.nan
                 params["crystal_scale"]=np.nan
+                params["spot_scale"]=np.nan  # CHAMIDK-EDIT SPOT-SCALE 2026-12-03
             else:
                 pdb = PDB_MAP[params["pdb_name"]]
             param_arr = [params["reso"], 1/params["reso"],
@@ -483,7 +512,8 @@ def run(args, seeds, jid, njobs, gvec=None):
                  params["crystal_scale"],
                  r1,r2,r3,r4,r5,r6,r7,r8,r9,
                  params['pitch_deg'], params['yaw_deg'],
-                 1 if HS.bg_only else 0]
+                 1 if HS.bg_only else 0,
+                 params["spot_scale"]]  # CHAMIDK-EDIT SPOT-SCALE 2026-12-03
 
             geom_array = [params["detector_distance"],
                              params["wavelength"],
@@ -507,8 +537,17 @@ def run(args, seeds, jid, njobs, gvec=None):
 
             t = time.time()-t
             times.append(t)
+            # >>> CHAMIDK-EDIT TIMING 2026-12-07: pre = masks/beamstop before simulate, post = hot pixels, downsampling, h5 write
+            _t_shot0 = time.time() - t
+            _tm = params.get("timings", {})
+            tlog.write(f"{jid},{i_shot},{os.path.basename(str(params.get('pdb_name')))},{params.get('n_mos_domains', '')},"
+                       f"{_t_sim0 - _t_shot0:.4f}," + ",".join(f"{_tm.get(k, float('nan')):.4f}" for k in TIME_COLS)
+                       + f",{_t_shot0 + t - _t_sim1:.4f},{t:.4f}\n")
+            tlog.flush()
+            # <<< CHAMIDK-EDIT TIMING 2026-12-07
             print(f"RANK {jid+1}/{njobs}: Done with shot {i_shot+1}/{Nshot} out of {args.nshot} total (took {t:.4f} sec).", flush=True)
 
+        tlog.close()  # CHAMIDK-EDIT TIMING 2026-12-07
         ave_t = np.mean(times)
         print(f"RANK{jid+1}: Done! Takes {ave_t:.4f} sec on average per image. (Other processes might still be simulating)" % np.mean(times))
 

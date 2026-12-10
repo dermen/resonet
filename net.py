@@ -39,6 +39,26 @@ def get_parser():
                         help="if geom is included as a dataset in the input file, use it for training")
     parser.add_argument("--error", type=float, default=0.07, help="the error threshold the model consider accurate")
     # >>> CHAMIDK-EDIT REL-ERROR 2026-11-19
+    # >>> CHAMIDK-EDIT BATCH-LOG 2026-11-23
+    parser.add_argument("--batchLog", type=int, default=0,
+                        help="write the training loss of every Nth batch to <outdir>/batch_losses.csv (0 = off); "
+                             "with several GPUs the loss is averaged over them")
+    parser.add_argument("--batchCheckpoints", type=int, nargs="+", default=None,
+                        help="in the FIRST epoch, save the model after these batch numbers as nety_ep1_batch<N>.nn; "
+                             "0 = the starting (random) weights before any update")
+    parser.add_argument("--batchCheckpointEpochs", type=int, default=1,   # CHAMIDK-EDIT BATCH-CKPT-EPOCHS 2026-12-01
+                        help="save the --batchCheckpoints in this many epochs from the start (files "
+                             "nety_ep<E>_batch<N>.nn); batch 0 is saved only in the first")
+    # <<< CHAMIDK-EDIT BATCH-LOG 2026-11-23
+    # >>> CHAMIDK-EDIT DIM-AUG 2026-11-29: dim the simulated TRAINING images (brightness augmentation)
+    parser.add_argument("--dimRange", type=float, nargs=2, default=None, metavar=("LO", "HI"),
+                        help="dim each training image: photons x f, f drawn log-uniformly in [LO, HI] per image "
+                             "(e.g. 0.01 1), then Poisson noise; images are sqrt(photons) so this squares, scales, "
+                             "resamples and takes the sqrt again. Only training batches are dimmed; the simulated "
+                             "test sets and the external/real test set are not. Default: off")
+    parser.add_argument("--dimProb", type=float, default=1.0,
+                        help="fraction of training images that get dimmed when --dimRange is set (default 1)")
+    # <<< CHAMIDK-EDIT DIM-AUG 2026-11-29
     parser.add_argument("--relError", type=float, default=None,
                         help="count a prediction as accurate if its resolution d is within this fraction of the label's d "
                              "(e.g. 0.10 = 10%%), instead of the absolute --error cut; applies to every logged accuracy")
@@ -373,6 +393,27 @@ def make_optimizer(params, opt_name, lr, momentum=0.9, weight_decay=0, nesterov=
 # <<< CHAMIDK-EDIT OPTIMIZER-OPTION 2026-10-27 END
 
 
+# >>> CHAMIDK-EDIT DIM-AUG 2026-11-29
+def _dim_images(x, dim_range, dim_prob=1.0):
+    """
+    Brightness augmentation for a batch of preprocessed images x (N, C, H, W), pixel = sqrt(photons):
+    each image's photons are multiplied by f ~ log-uniform[lo, hi] (with probability dim_prob, else f = 1),
+    resampled with Poisson noise, and returned as sqrt(photons) again. Pixels that were 0 (masked) stay 0.
+    """
+    lo, hi = float(min(dim_range)), float(max(dim_range))
+    n = x.shape[0]
+    shape = (n,) + (1,) * (x.dim() - 1)
+    u = torch.rand(shape, device=x.device)
+    f = torch.exp(np.log(lo) + u * (np.log(hi) - np.log(lo)))
+    xf = x.float()
+    photons = torch.poisson(xf.clamp(min=0) ** 2 * f)
+    out = torch.sqrt(photons).to(x.dtype)
+    if dim_prob < 1:   # the images not chosen are left exactly as they were
+        out = torch.where(torch.rand(shape, device=x.device) < dim_prob, out, x)
+    return out
+# <<< CHAMIDK-EDIT DIM-AUG 2026-11-29
+
+
 def _train_iter(data, labels, model, criterion, optimizer, sgnums=None):
     """
     :param data: data tensor
@@ -415,7 +456,10 @@ def do_training(h5input, h5label, h5imgs, outdir,
          use_sgnums=False, manual_seed=None, kernel_size=7, num_fc=100, test_master=None,
          opt_name="sgd",  # CHAMIDK-EDIT OPTIMIZER-OPTION 2026-10-27: opt_name
          external_is_real_data=False, test_label_sel=None,  # CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19
-         rel_error=None):  # CHAMIDK-EDIT REL-ERROR 2026-11-19
+         rel_error=None,  # CHAMIDK-EDIT REL-ERROR 2026-11-19
+         batch_log=0, batch_checkpoints=None,  # CHAMIDK-EDIT BATCH-LOG 2026-11-23
+         batch_ckpt_epochs=1,  # CHAMIDK-EDIT BATCH-CKPT-EPOCHS 2026-12-01
+         dim_range=None, dim_prob=1.0):  # CHAMIDK-EDIT DIM-AUG 2026-11-29
 
     training_args = list(locals().items())
     # model and criterion choices
@@ -628,8 +672,19 @@ def do_training(h5input, h5label, h5imgs, outdir,
         if COMM is not None:  # or if train_tens.sampler is not None
             train_tens.sampler.set_epoch(epoch)
 
+        # >>> CHAMIDK-EDIT BATCH-LOG 2026-11-23: per-batch loss file and first-epoch checkpoints
+        is_root = COMM is None or COMM.rank == 0
+        if epoch == starting_ep and batch_checkpoints and 0 in batch_checkpoints and is_root:
+            torch.save(nety.state_dict(), os.path.join(outdir, "nety_ep%d_batch0.nn" % (epoch + 1)))
+        if batch_log and is_root and epoch == starting_ep:
+            with open(os.path.join(outdir, "batch_losses.csv"), "w") as fh:
+                fh.write("epoch,batch,loss\n")
+        # <<< CHAMIDK-EDIT BATCH-LOG 2026-11-23
+
         for i, tensors in enumerate(train_tens):
             data = (tensors[0],)
+            if dim_range is not None:   # CHAMIDK-EDIT DIM-AUG 2026-11-29: training batches only
+                data = (_dim_images(tensors[0], dim_range, dim_prob),)
             labels = tensors[1]
             sgnums = None
             if len(tensors) == 3:
@@ -647,6 +702,20 @@ def do_training(h5input, h5label, h5imgs, outdir,
             else:
                 outputs = _train_iter(data, labels, nety, criterion, optimizer, sgnums)
             #print("Predictions are in the range %f-%f" % (outputs.min().item(), outputs.max().item() ) )
+            # >>> CHAMIDK-EDIT BATCH-LOG 2026-11-23
+            if batch_log and (i + 1) % batch_log == 0:
+                with torch.no_grad():   # the loss of this batch, as used for the update (before the step)
+                    _o = outputs.reshape(labels.shape) if outputs.numel() == labels.numel() else outputs
+                    bl = criterion(_o, labels).item()
+                if COMM is not None:
+                    bl = COMM.allreduce(bl) / COMM.size
+                if is_root:
+                    with open(os.path.join(outdir, "batch_losses.csv"), "a") as fh:
+                        fh.write("%d,%d,%.7f\n" % (epoch + 1, i + 1, bl))
+            if epoch - starting_ep < batch_ckpt_epochs and batch_checkpoints and (i + 1) in batch_checkpoints \
+                    and is_root:   # CHAMIDK-EDIT BATCH-CKPT-EPOCHS 2026-12-01: was epoch == starting_ep
+                torch.save(nety.state_dict(), os.path.join(outdir, "nety_ep%d_batch%d.nn" % (epoch + 1, i + 1)))
+            # <<< CHAMIDK-EDIT BATCH-LOG 2026-11-23
 
         ttrain = time.time()-t0
         if COMM is None or COMM.rank==0:
@@ -770,7 +839,10 @@ def main():
                 opt_name=args.optimizer,  # CHAMIDK-EDIT OPTIMIZER-OPTION 2026-10-27: opt_name
                 external_is_real_data=args.externalIsRealData,
                 test_label_sel=args.testLabelSel,  # CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19
-                rel_error=args.relError)  # CHAMIDK-EDIT REL-ERROR 2026-11-19
+                rel_error=args.relError,  # CHAMIDK-EDIT REL-ERROR 2026-11-19
+                batch_log=args.batchLog, batch_checkpoints=args.batchCheckpoints,  # CHAMIDK-EDIT BATCH-LOG 2026-11-23
+                batch_ckpt_epochs=args.batchCheckpointEpochs,  # CHAMIDK-EDIT BATCH-CKPT-EPOCHS 2026-12-01
+                dim_range=args.dimRange, dim_prob=args.dimProb)  # CHAMIDK-EDIT DIM-AUG 2026-11-29
 
 
 if __name__ == "__main__":

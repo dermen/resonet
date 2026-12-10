@@ -55,12 +55,19 @@ class Simulator:
                  pdb_name=None, plastic_stol=None, dev=0, mos_dom_override=None, vary_background_scale=False,
                  randomize_dist=None, randomize_wavelen=None, randomize_center=False,
                  randomize_scale=False, low_bg_chance=0, uniform_reso=False, roi=None,
-                 old_multi_spread=True, cbf_name=None):
+                 old_multi_spread=True, cbf_name=None,
+                 spot_scale_range=None,  # CHAMIDK-EDIT SPOT-SCALE 2026-12-03: spot_scale_range
+                 bg_scale_range=None):  # CHAMIDK-EDIT BG-SCALE 2026-12-04: bg_scale_range
         """
 
         :param rot_mat: specific orientation matrix for crystal
         :param multi_lattice_chance:  probabilitt to include more lattices
         :param max_lat: maximum number of lattices per shot (will be chosen randomly if > 1)
+        :param spot_scale_range: (CHAMIDK-EDIT SPOT-SCALE 2026-12-03) (lo, hi): multiply the spots (not the background) of this image by a
+            factor drawn log-uniformly in [lo, hi], before noise is added. None = 1 (unchanged). Stored as "spot_scale".
+        :param bg_scale_range: (CHAMIDK-EDIT BG-SCALE 2026-12-04) (lo, hi): scale the background of this image by a factor drawn
+            log-uniformly in [lo, hi] (continuous), instead of the discrete vary_background_scale choices. Takes
+            precedence over vary_background_scale / low_bg_chance. None = unchanged behaviour. Stored as "bg_scale".
         :param mos_min_max: values for determing the size of the mosaic spread. Should be lower, upper bounds given in degrees 
         :param pdb_name: path to the pdb subfolder (for debug purposes).
         :param plastic_stol: path to the plastic `sin theta over lambda` file (debug purposes only)
@@ -80,6 +87,10 @@ class Simulator:
             but not the python package fabio (for reasons unknown)
         :return: parameters and simulated image
         """
+        _t0 = _tp = time.perf_counter(); timings = {}  # CHAMIDK-EDIT TIMING 2026-12-07: seconds per step, returned as param_dict["timings"]
+        def _lap(name):  # CHAMIDK-EDIT TIMING 2026-12-07
+            nonlocal _tp
+            _now = time.perf_counter(); timings[name] = timings.get(name, 0.0) + _now - _tp; _tp = _now
         if multi_lattice_chance > 0:
             assert self.shots_per_example == 1
         if multi_lattice_chance > 0 or self.shots_per_example > 1:
@@ -93,8 +104,16 @@ class Simulator:
         crystal_scale = 1
         if randomize_scale:
             crystal_scale = np.random.choice([1,1,1,1,2,2,3])
+        # >>> CHAMIDK-EDIT SPOT-SCALE 2026-12-03: per-image spot brightness multiplier (spots only, applied before noise)
+        spot_scale = 1.0
+        if spot_scale_range is not None:
+            ss_lo, ss_hi = spot_scale_range
+            assert 0 < ss_lo <= ss_hi, "spot_scale_range must be 0 < lo <= hi"
+            spot_scale = float(np.exp(np.random.uniform(np.log(ss_lo), np.log(ss_hi))))
+        # <<< CHAMIDK-EDIT SPOT-SCALE 2026-12-03
         C = make_crystal.load_crystal(pdb_name, rot_mat, crystal_scale, cut_1p2=paths_and_const.CUT_1P2,
                                       xtal_shape=self.xtal_shape)
+        _lap("crystal")  # CHAMIDK-EDIT TIMING 2026-12-07: choose PDB, draw spot_scale, read PDB + MTZ
         mos_min = mos_max = None  # will default to values in paths_and_const.py
         if mos_min_max is not None:
             mos_min, mos_max = mos_min_max
@@ -168,6 +187,7 @@ class Simulator:
             shot_beam = self.BEAM
             shot_det = self.DET
 
+        _lap("geometry")  # CHAMIDK-EDIT TIMING 2026-12-07: mosaicity draw, detector/beam randomization, theta map
         S.beam = nb_beam
         S.detector = shot_det
         S.instantiate_nanoBragg(oversample=1)
@@ -245,6 +265,7 @@ class Simulator:
                 spots /= (num_additional_lat+1)
 
         all_spots = [spots] + extra_shots
+        _lap("spots")  # CHAMIDK-EDIT TIMING 2026-12-07: nanoBragg instantiate + Bragg spot simulation (GPU) incl. extra lattices
 
         if self.verbose:
             print("sim random bg", flush=True)
@@ -258,16 +279,26 @@ class Simulator:
         else:
             reso, Bfac_img = make_sims.get_Bfac_img(STOL)
 
+        _lap("bfactor")  # CHAMIDK-EDIT TIMING 2026-12-07: choose plastic, resolution label + B-factor image
         if self.gpud is None:
             plastic = make_sims.random_bg(shot_det, shot_beam, plastic_stol, roi=roi)
             bg = plastic + shot_air_and_water
         else:
             bg = self.sim_background(shot_det, shot_beam, dev, plastic_stol, redo_air_water) 
 
+        _lap("background")  # CHAMIDK-EDIT TIMING 2026-12-07: air + water + plastic background (GPU)
         if paths_and_const.FLAT_BACKGROUND:
             bg = np.ones_like(bg)* np.mean(bg)
         bg_scale = 1
-        if vary_background_scale:
+        # >>> CHAMIDK-EDIT BG-SCALE 2026-12-04: continuous log-uniform background scale (takes precedence over vary_background_scale)
+        if bg_scale_range is not None:
+            bs_lo, bs_hi = bg_scale_range
+            assert 0 < bs_lo <= bs_hi, "bg_scale_range must be 0 < lo <= hi"
+            bg_scale = float(np.exp(np.random.uniform(np.log(bs_lo), np.log(bs_hi))))
+            if self.verbose:
+                print("Scaling background by %.4f (bg_scale_range)" % bg_scale)
+        # <<< CHAMIDK-EDIT BG-SCALE 2026-12-04  (next line was `if vary_background_scale:`)
+        elif vary_background_scale:
             
             low_bg_scale = np.random.choice([0.01, 0.05, 0.05,  0.1])
             norm_bg_scale = np.random.choice([1, 1, 1.25, 1.5, 2])
@@ -276,21 +307,27 @@ class Simulator:
             if self.verbose:
                 print("Scaling background by %.3f" % bg_scale)
 
+        _lap("bg_scale")  # CHAMIDK-EDIT TIMING 2026-12-07: bg_scale draw
         make_sims.set_noise(S.D)
         noise_imgs = []
         all_spots_scaled = []
         for spots in all_spots:
-            spots_scaled = Bfac_img*paths_and_const.VOL*spots
+            # CHAMIDK-EDIT SPOT-SCALE 2026-12-03: multiply by spot_scale. Original line:
+            #   spots_scaled = Bfac_img*paths_and_const.VOL*spots
+            _lap("noise")  # CHAMIDK-EDIT TIMING 2026-12-07: (set_noise / previous image's noise)
+            spots_scaled = spot_scale*Bfac_img*paths_and_const.VOL*spots
             all_spots_scaled.append(spots_scaled)
             if self.bg_only:
                 img = bg*bg_scale
             else:
                 img = spots_scaled + bg*bg_scale
 
+            _lap("scale")  # CHAMIDK-EDIT TIMING 2026-12-07: spot_scale*Bfac*VOL*spots + bg*bg_scale
             S.D.raw_pixels = flex.double(img.ravel())
             S.D.add_noise()
             noise_img = S.D.raw_pixels.as_numpy_array().reshape(img_sh)
             noise_imgs.append(noise_img)
+            _lap("noise")  # CHAMIDK-EDIT TIMING 2026-12-07: numpy -> flex, Poisson + calibration noise, flex -> numpy
 
         param_dict = {"reso": reso,
                       "multi_lattice": use_multi,
@@ -304,6 +341,7 @@ class Simulator:
                       "pdb_name": pdb_name, 
                       "mos_spread": mos_spread,
                       "crystal_scale": crystal_scale,
+                      "spot_scale": spot_scale,  # CHAMIDK-EDIT SPOT-SCALE 2026-12-03
                       "Umat": S.crystal.dxtbx_crystal.get_U(),
                       "pitch_deg": pitch_angle*180/np.pi,
                       "yaw_deg": yaw_angle*180/np.pi,
@@ -319,6 +357,10 @@ class Simulator:
             S.D.raw_pixels = raw_pix
             S.D.to_cbf(cbf_name, toggle_conventions=True)
         S.D.free_all()
+        _lap("finish")  # CHAMIDK-EDIT TIMING 2026-12-07: param dict, optional CBF, free_all
+        timings["simulate_total"] = time.perf_counter() - _t0  # CHAMIDK-EDIT TIMING 2026-12-07
+        param_dict["timings"] = timings  # CHAMIDK-EDIT TIMING 2026-12-07
+        param_dict["n_mos_domains"] = n_mos  # CHAMIDK-EDIT TIMING 2026-12-07: number of mosaic domains simulated (drives spot time)
 
         self.shot_det = shot_det
         self.shot_beam = shot_beam

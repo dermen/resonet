@@ -32,6 +32,7 @@ LAMBDA_FILE = os.path.join(dirname, "e080_2.lam")
 LAUE_MODE = False
 PEAK_MODE = False
 BEAM_SIZE_MM = 0.03
+RANDOM_SCALES=[0.1,0.1,0.1,0.2,0.3]
 FLUX = 4e11  # photons per pulse
 XTALSIZE_MM = 0.025
 #CENTER_WINDOW_MM = 100  # if randomizing beam center, vary the center around a box of this edge size
@@ -42,7 +43,7 @@ DOMAINSIZE_MM = 5e-5
 FLAT_BACKGROUND = False
 VOL = (XTALSIZE_MM / DOMAINSIZE_MM)**3  # scales the diffraction
 #FIX_RES = None # 0.5/.29989  # optionally fix the resolution for all simulations ...
-FIX_RES = 0.5/.29989  # optionally fix the resolution for all simulations ...
+FIX_RES = None  # CHAMIDK-EDIT FIX-RES 2026-12-04, was 0.5/.29989 # optionally fix the resolution for all simulations ...
 RANDOM_TILT_PITCH_DEG = 3
 RANDOM_TILT_YAW_DEG = 3
 
