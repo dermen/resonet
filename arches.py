@@ -128,7 +128,9 @@ class RESNetBase(nn.Module):
         x = self.fc2(x)
         if self.binary:
             x = self.Sigmoid(x)
-        if y is not None:
+        # raw_output: return fc2 as is (e.g. MoG head parameters, see utils/prob_head.py),
+        # the head then applies the geometry itself
+        if y is not None and not getattr(self, "raw_output", False):
             if y.shape[-1] == 4:  # NEWWAY provide downsampling factor directly
                 detdist, pixsize, wavelen, fact = y.T
 

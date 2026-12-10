@@ -24,21 +24,36 @@ def strip_names_in_state(orig_state):
     return new_state
 
 
-def load_model(state_name, arch="res50", ori_mode=False):
+def load_model(state_name, arch="res50", ori_mode=False, prob_head_kwargs=None):
+    """
+    :param prob_head_kwargs: MoGHead kwargs (num_comp, geom_dim0, log_dims), only needed for --probHead
+        model files saved before the head config was stored in the state dict
+    If the model file has a MoG head (net.py --probHead), it is attached as model.prob_head and the
+    model returns the raw head parameters (model.raw_output, see utils/prob_head.py)
+    """
     assert HAS_TORCH
     assert arch in ARCHES
+    from resonet.utils.prob_head import MoGHead
     kwargs = {"dev": "cpu"}
     if ori_mode:
         kwargs["nout"] = 6
-    model = ARCHES[arch](**kwargs)
-    model.ori_mode = ori_mode
     temp = torch.load(state_name, map_location=torch.device('cpu'), weights_only=True)
     state = OrderedDict()
     for k,v in temp.items():
         if k.startswith("module."):
             k = k[7:]
         state[k] = v
-        
+
+    head = MoGHead.from_state_dict(state, **(prob_head_kwargs or {}))
+    if head is not None:
+        kwargs["nout"] = head.num_params
+        state.setdefault("prob_head._extra_state", head.config)
+    model = ARCHES[arch](**kwargs)
+    model.ori_mode = ori_mode
+    if head is not None:
+        model.prob_head = head
+        model.raw_output = True
+
     model.load_state_dict(state, strict=False)
     model = model.to("cpu")
     model = model.eval()
