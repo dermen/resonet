@@ -86,6 +86,12 @@ def get_parser():
                         help="label name(s) to read from --testMaster (default: same as --labelSel), e.g. "
                              "one_over_reso_isigi or one_over_reso_cc12")
     # <<< CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19 END
+    parser.add_argument("--probHead", action="store_true",
+                        help="probabilistic head: fit a mixture-of-Gaussians posterior over all --labelSel labels "
+                             "(NLL loss, --loss is ignored).")
+    parser.add_argument("--numComp", type=int, default=8, help="number of mixture components (--probHead)")
+    parser.add_argument("--probLogLabels", nargs="+", default=None,
+                        help="names of --labelSel labels to model in log space (--probHead), e.g. bg_scale")
     return parser
 
 
@@ -108,6 +114,7 @@ from torchvision import transforms
 from resonet.utils import orientation
 from resonet.params import ARCHES, LOSSES
 from resonet.loaders import H5SimDataDset
+from resonet.utils.prob_head import MoGHead, MoGNLL
 
 
 def get_logger(filename=None, level="info", do_nothing=False):
@@ -158,10 +165,13 @@ def _get_b_to_d_mlp(dev):
 
 #def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3):
 def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3, external_is_real_data=False,
-             rel_error=None, label_is_inverse=True): #added new boolean flag; CHAMIDK-EDIT REL-ERROR 2026-11-19: rel_error
+             rel_error=None, label_is_inverse=True, #added new boolean flag; CHAMIDK-EDIT REL-ERROR 2026-11-19: rel_error
+             prob_head=None):
     """
     tens is return value of tensorloader
     TODO make validation multi-channel (e.g. average accuracy over all labels)
+    prob_head: utils.prob_head.MoGHead, if the model outputs MoG parameters. The loss is then the NLL,
+        and the accuracy uses the posterior mean of the first (resolution) label only
     """
     logger = logging.getLogger("resonet")
     using_bce = str(criterion).startswith("BCE")
@@ -174,6 +184,7 @@ def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3, external
     all_pred = []
     all_loss = []
     all_loss_raw = []   # CHAMIDK-EDIT RAW-REAL-LOSS 2026-11-20: real-data loss before the B-factor MLP
+    all_l1 = []  # prob_head: L1 of the posterior mean
     for i, tensors in enumerate(input_tens):
         data = (tensors[0],)
         labels = tensors[1]
@@ -197,12 +208,27 @@ def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3, external
             nb, nq = x.shape[:2]
             x = x.reshape(nb * nq, 1, *x.shape[2:])
             rest = tuple(t.repeat_interleave(nq, dim=0) for t in data[1:])   # geometry: one copy per quadrant
-            pred = model(x, *rest).reshape(nb, nq).max(dim=1, keepdim=True).values
+            if prob_head is None:
+                pred = model(x, *rest).reshape(nb, nq).max(dim=1, keepdim=True).values
+            else:
+                # keep the quadrant with the largest posterior-mean 1/d, and its posterior
+                raw = model(x, *rest)
+                best = prob_head.point_estimate(raw, *rest)[:, 0].reshape(nb, nq).argmax(dim=1)
+                rows = torch.arange(nb, device=best.device) * nq + best
+                raw = raw[rows]
+                geom = rest[0][rows] if rest else None
         else:
             pred = model(*data)   # 1/d from the network (1/A)
+            if prob_head is not None:
+                raw, geom = pred, (data[1] if len(data) > 1 else None)
+        if prob_head is not None:
+            # real data has only the resolution label: score the marginal of label 0
+            dims = [0] if labels.shape[1] < prob_head.ndim else None
+            prob_loss = -prob_head.log_prob(raw, labels, geom, dims=dims).mean()
+            pred = prob_head.point_estimate(raw, geom)[:, :labels.shape[1]].to(labels.dtype)
         if external_is_real_data:
             # CHAMIDK-EDIT RAW-REAL-LOSS 2026-11-20: also score the raw model output (no MLP) on the same images
-            if not ori_loss and not using_bce:
+            if not ori_loss and not using_bce and prob_head is None:
                 all_loss_raw.append(criterion(pred.reshape(labels.shape), labels).item())
             # real data: use 1/d after the B-factor MLP, as resonet ImagePredict.d_from_MLP / SSRL's pipeline:
             # d = 1/pred -> B = 4 d^2 + 12 (Holton 2009) -> MLP -> d_mlp; prediction = 1/d_mlp
@@ -220,6 +246,9 @@ def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3, external
             else:
                 loss_per = criterion(pred, labels, reduce=False)
             loss = loss_per.mean()
+        elif prob_head is not None:
+            loss = prob_loss
+            all_l1.append((pred - labels)[:, 0].abs().mean().item())
         else:
             loss = criterion(pred, labels)
 
@@ -247,6 +276,8 @@ def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3, external
                     errors = (pred-labels).abs()
                 # <<< CHAMIDK-EDIT REL-ERROR 2026-11-19 END
             is_accurate = errors < (rel_error if (rel_error is not None and not ori_loss) else error)
+            if prob_head is not None:
+                is_accurate = is_accurate[:, :1]   # accuracy of the resolution label only
             nacc += is_accurate.all(dim=1).sum().item()
             total += len(labels)
 
@@ -258,6 +289,7 @@ def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3, external
         all_pred = COMM.bcast(COMM.reduce(all_pred))
         all_loss = COMM.bcast(COMM.reduce(all_loss))
         all_loss_raw = COMM.bcast(COMM.reduce(all_loss_raw))   # CHAMIDK-EDIT RAW-REAL-LOSS 2026-11-20
+        all_l1 = COMM.bcast(COMM.reduce(all_l1))
         nacc = COMM.bcast(COMM.reduce(nacc))
         total = COMM.bcast(COMM.reduce(total))
 
@@ -296,6 +328,9 @@ def validate(input_tens, model, epoch, criterion, COMM=None, error=0.3, external
             logger.info("\treal-data loss: raw (no MLP)=%.7f, with B-factor MLP=%.7f"
                         % (np.mean(all_loss_raw), ave_loss))
         # <<< CHAMIDK-EDIT RAW-REAL-LOSS 2026-11-20
+        if all_l1:
+            logger.info("\tNLL=%.5f, posterior-mean L1 (label 0, %s)=%.7f"
+                        % (ave_loss, "with B-factor MLP" if external_is_real_data else "raw", np.mean(all_l1)))
         return acc, ave_loss, all_lab, all_pred
     else:
         acc = np.sum(all_pred == all_lab) / all_pred.shape[-1] * 100
@@ -414,7 +449,7 @@ def _dim_images(x, dim_range, dim_prob=1.0):
 # <<< CHAMIDK-EDIT DIM-AUG 2026-11-29
 
 
-def _train_iter(data, labels, model, criterion, optimizer, sgnums=None):
+def _train_iter(data, labels, model, criterion, optimizer, sgnums=None, prob_head=None):
     """
     :param data: data tensor
     :param labels: label tensor
@@ -422,6 +457,7 @@ def _train_iter(data, labels, model, criterion, optimizer, sgnums=None):
     :param criterion: pytorch loss
     :param optimizer: pytorch optimizer
     :param sgnums:
+    :param prob_head: MoGHead, if criterion is its NLL (which needs the geometry)
     """
 
     ori_loss = criterion.__module__ == 'resonet.utils.orientation'
@@ -434,6 +470,8 @@ def _train_iter(data, labels, model, criterion, optimizer, sgnums=None):
         assert torch.all( torch.round(torch.linalg.det(outputs)) == 1).item()
     if ori_loss and sgnums is not None:
         loss = criterion(outputs, labels, sgnums=sgnums)
+    elif prob_head is not None:
+        loss = criterion(outputs, labels, data[1] if len(data) > 1 else None)
     else:
         loss = criterion(outputs, labels)
     loss.backward()
@@ -459,7 +497,8 @@ def do_training(h5input, h5label, h5imgs, outdir,
          rel_error=None,  # CHAMIDK-EDIT REL-ERROR 2026-11-19
          batch_log=0, batch_checkpoints=None,  # CHAMIDK-EDIT BATCH-LOG 2026-11-23
          batch_ckpt_epochs=1,  # CHAMIDK-EDIT BATCH-CKPT-EPOCHS 2026-12-01
-         dim_range=None, dim_prob=1.0):  # CHAMIDK-EDIT DIM-AUG 2026-11-29
+         dim_range=None, dim_prob=1.0,  # CHAMIDK-EDIT DIM-AUG 2026-11-29
+         prob_head=False, num_comp=4, prob_log_labels=None):
 
     training_args = list(locals().items())
     # model and criterion choices
@@ -556,6 +595,27 @@ def do_training(h5input, h5label, h5imgs, outdir,
     if ori_mode:
         nout = 6  # assert label sel is r1 r2 r3 r4 r5 r6 r7 r8 r9
 
+    head = None
+    if prob_head:
+        assert not ori_mode and arch != "counter"
+        log_dims = []
+        for name in prob_log_labels or []:
+            if label_sel is None or name not in label_sel:
+                raise ValueError("--probLogLabels %s is not in --labelSel" % name)
+            log_dims.append(label_sel.index(name))
+        # RESNets map their output through the geometry (a pixel radius -> 1/d), so with geometry the
+        # head models label 0 as a radius; LeNet takes the geometry as extra features instead
+        geom_dim0 = use_geom and arch.startswith("res")
+        head = MoGHead(all_imgs.nlab, num_comp, geom_dim0=geom_dim0, log_dims=log_dims, label_names=label_sel)
+        # standardise each latent label over the training split
+        train_rows = np.sort(train_imgs.indices)
+        with h5py.File(h5input, "r") as h5_:
+            train_labs = h5_[h5label][()][train_rows][:, all_imgs.label_sel]
+            train_geom = all_imgs.get_geom(h5_["geom"])[train_rows] if geom_dim0 else None
+        head.fit_standardisation(train_labs, train_geom)
+        head = head.to(all_imgs.dev)
+        nout = head.num_params
+
     # instantiate model
     # TODO make geometry length a variable (for now its always [detdist, pixsize, wavelen, fastdim, slowdim]
     if arch=="counter":
@@ -564,13 +624,22 @@ def do_training(h5input, h5label, h5imgs, outdir,
         if cp is None:
             nety = ARCHES[arch](nout=nout, dev=all_imgs.dev, dropout=dropout, ngeom=5, weights=weights,
                                 kernel_size=kernel_size, num_fc=num_fc)
+            if head is not None:
+                nety.prob_head = head
         else:
             nety = ARCHES[arch](nout=nout, dev="cpu", dropout=dropout, ngeom=5, weights=weights,
                                 kernel_size=kernel_size, num_fc=num_fc)
+            if head is not None:
+                nety.prob_head = head.cpu()  # standardisation is restored from the checkpoint
+                # checkpoints from before the head config was saved
+                cp["model_state"].setdefault("prob_head._extra_state", head.config)
             nety.load_state_dict(cp["model_state"])
             nety = nety.to(all_imgs.dev)
 
     nety.ori_mode = ori_mode
+    if head is not None:
+        nety.raw_output = True   # the head applies the geometry (arches.RESNetBase.forward)
+        head = nety.prob_head
 
     if COMM is not None:
         nety = torch.nn.SyncBatchNorm.convert_sync_batchnorm(nety)
@@ -589,6 +658,8 @@ def do_training(h5input, h5label, h5imgs, outdir,
                                          dev=all_imgs.dev)
         else:
             criterion = orientation.loss
+    if head is not None:
+        criterion = MoGNLL(head)
     # >>> CHAMIDK-EDIT OPTIMIZER-OPTION 2026-10-27 BEGIN
     # Original lines:
     #   optimizer = optim.SGD(nety.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay, nesterov=nesterov, dampening=damp )
@@ -615,6 +686,9 @@ def do_training(h5input, h5label, h5imgs, outdir,
         logger.info("Training arg %s" % arg_s)
 
     logger.info("Training for %d outputs" % all_imgs.nlab)
+    if head is not None:
+        logger.info("MoG head: %d components, %d network outputs, label 0 %s, log labels %s"
+                    % (num_comp, nout, "as log pixel radius" if head.geom_dim0 else "standardised", prob_log_labels))
 
     if COMM is None or COMM.rank==0:
         # optional plots
@@ -698,9 +772,9 @@ def do_training(h5input, h5label, h5imgs, outdir,
                     % (epoch+1, i+1, nbatch), flush=True)
             if debug_mode:
                 with torch.autograd.detect_anomaly():
-                    outputs = _train_iter(data, labels, nety, criterion, optimizer, sgnums)
+                    outputs = _train_iter(data, labels, nety, criterion, optimizer, sgnums, head)
             else:
-                outputs = _train_iter(data, labels, nety, criterion, optimizer, sgnums)
+                outputs = _train_iter(data, labels, nety, criterion, optimizer, sgnums, head)
             #print("Predictions are in the range %f-%f" % (outputs.min().item(), outputs.max().item() ) )
             # >>> CHAMIDK-EDIT BATCH-LOG 2026-11-23
             if batch_log and (i + 1) % batch_log == 0:
@@ -729,17 +803,22 @@ def do_training(h5input, h5label, h5imgs, outdir,
             logger.info("Computing test accuracy:")
             # >>> CHAMIDK-EDIT REL-ERROR 2026-11-19: relative accuracy (labels named one_over_* are 1/d)
             _inv = lambda sel: bool(sel) and all(isinstance(n, str) and n.startswith("one_over") for n in sel)
+            if head is not None:   # accuracy uses label 0 only
+                _inv = lambda sel, _f=_inv: _f(sel[:1] if sel else sel)
             acc, test_loss, test_lab, test_pred = validate(test_tens, nety, epoch, criterion, COMM, error=error,
-                                                           rel_error=rel_error, label_is_inverse=_inv(label_sel))
+                                                           rel_error=rel_error, label_is_inverse=_inv(label_sel),
+                                                           prob_head=head)
             logger.info("Computing train accuracy:")
             train_acc,train_loss,_,_ = validate(train_tens_validate, nety, epoch, criterion, COMM, error=error,
-                                                rel_error=rel_error, label_is_inverse=_inv(label_sel))
+                                                rel_error=rel_error, label_is_inverse=_inv(label_sel),
+                                                prob_head=head)
             if test_extern_tens is not None:
                 logger.info("Computing test-external accuracy:")
                 ext_acc, test_ext_loss, _, _ = validate(test_extern_tens, nety, epoch, criterion, COMM, error=error,
                                                         external_is_real_data=external_is_real_data,  # CHAMIDK-EDIT REAL-DATA-VALIDATION 2026-11-19
                                                         rel_error=rel_error,
-                                                        label_is_inverse=_inv(test_label_sel or label_sel))
+                                                        label_is_inverse=_inv(test_label_sel or label_sel),
+                                                        prob_head=head)
 
             if test_extern_tens is not None:
                 logger.info("Train loss=%.7f, Test loss=%.7f, Test extern loss=%.7f" % (train_loss, test_loss, test_ext_loss))
@@ -842,7 +921,8 @@ def main():
                 rel_error=args.relError,  # CHAMIDK-EDIT REL-ERROR 2026-11-19
                 batch_log=args.batchLog, batch_checkpoints=args.batchCheckpoints,  # CHAMIDK-EDIT BATCH-LOG 2026-11-23
                 batch_ckpt_epochs=args.batchCheckpointEpochs,  # CHAMIDK-EDIT BATCH-CKPT-EPOCHS 2026-12-01
-                dim_range=args.dimRange, dim_prob=args.dimProb)  # CHAMIDK-EDIT DIM-AUG 2026-11-29
+                dim_range=args.dimRange, dim_prob=args.dimProb,  # CHAMIDK-EDIT DIM-AUG 2026-11-29
+                prob_head=args.probHead, num_comp=args.numComp, prob_log_labels=args.probLogLabels)
 
 
 if __name__ == "__main__":

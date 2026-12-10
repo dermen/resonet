@@ -321,6 +321,9 @@ class ImagePredict:
         self._check_model("reso")
 
         one_over_reso = self.reso_model(self.pixels, self.geom)
+        head = getattr(self.reso_model, "prob_head", None)
+        if head is not None:  # --probHead model: posterior mean (see resolution_posterior)
+            one_over_reso = head.point_estimate(one_over_reso, self._head_geom())[:, 0]
 
         if use_min:
             reso = torch.min(1/one_over_reso).item()
@@ -332,6 +335,50 @@ class ImagePredict:
         elif self.use_modern_reso:
             reso = d_to_dnew(reso)
         return reso
+
+    def _head_geom(self):
+        """geometry tensor with one row per quadrant tensor, for the MoG head"""
+        return self.geom.expand(len(self.pixels), -1)
+
+    def resolution_posterior(self, n_samples=1000, use_min=True):
+        """
+        posterior samples from a probabilistic resolution model (net.py --probHead)
+        :param n_samples: number of samples
+        :param use_min: sample the quadrant with the highest posterior-mean 1/d (as detect_resolution and the
+            net.py validation), else pool the samples of all quadrants
+        :return: dict, label name -> samples (n_samples,). "reso" holds resolution samples in Angstrom,
+            corrected like detect_resolution (B-factor MLP or d_to_dnew); the head's other labels (e.g. bg_scale)
+            are keyed by their --labelSel names. Label 0 is assumed to be 1/d, as in detect_resolution
+        """
+        self._check_pixels()
+        self._check_geom()
+        self._check_model("reso")
+        head = getattr(self.reso_model, "prob_head", None)
+        if head is None:
+            raise ValueError("reso_model has no probabilistic head (net.py --probHead)")
+
+        with torch.no_grad():
+            raw = self.reso_model(self.pixels, self.geom)
+            geom = self._head_geom()
+            if use_min:
+                best = head.point_estimate(raw, geom)[:, 0].argmax()
+                raw, geom = raw[best:best + 1], geom[best:best + 1]
+            samples = head.sample(raw, n_samples, geom).reshape(-1, head.ndim)
+            if not use_min:  # equal weight per quadrant
+                samples = samples[torch.randperm(len(samples), device=samples.device)[:n_samples]]
+
+            reso = 1 / samples[:, 0]
+            if self.B_to_d_model is not None:
+                B = (4 * reso ** 2 + 12)[:, None]
+                reso = self.B_to_d_model(B.to(next(self.B_to_d_model.parameters()).device))[:, 0]
+            elif self.use_modern_reso:
+                reso = torch.as_tensor(np.vectorize(d_to_dnew)(reso.cpu().numpy()))
+
+        names = head.label_names or ["label%d" % i for i in range(head.ndim)]
+        posterior = {"reso": reso.cpu().numpy()}
+        for i in range(1, head.ndim):
+            posterior[names[i]] = samples[:, i].cpu().numpy()
+        return posterior
 
     def d_from_MLP(self, d):
         B = 4 * d ** 2 + 12  # Holton 2009 model
